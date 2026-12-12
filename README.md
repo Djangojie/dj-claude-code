@@ -5,8 +5,7 @@ DJ Claude Code 是本地编码助手。它可以读取项目、写文件和执�
 进程在审批时退出后，可以从同一轮任务接着跑。
 已经保存结果的工具调用会被跳过。
 
-项目基于 [KamaClaude](https://github.com/youngyangyang04/KamaClaude)。
-原作者和许可证见 [LICENSE](LICENSE)。
+[LICENSE](LICENSE)
 
 ## 启动
 
