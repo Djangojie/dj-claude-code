@@ -19,6 +19,7 @@ class BaseTool(ABC):
     name: str
     description: str
     input_schema: dict[str, object]
+    replay_safe: ClassVar[bool] = False
     params_model: ClassVar[type[BaseModel] | None] = None
 
     # 执行工具调用，返回结果或错误

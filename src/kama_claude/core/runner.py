@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from kama_claude.core.bus.events import RunFinishedEvent, RunStartedEvent
+from kama_claude.core.checkpoint import RunCheckpoint
 from kama_claude.core.compact.compactor import Compactor
 from kama_claude.core.config import KamaConfig
 from kama_claude.core.context import ExecutionContext
@@ -149,8 +150,17 @@ class AgentRunner:
         store: SessionStore | None = None,
         system_prompt_override: str | None = None,
         tool_whitelist: list[str] | None = None,
+        checkpoint: RunCheckpoint | None = None,
+        resume_context: ExecutionContext | None = None,
     ) -> RunOutcome:
         run_id = run_id or new_run_id()
+        if checkpoint is not None:
+            if session is not None or store is not None:
+                raise ValueError("Checkpoint recovery is available for standalone runs.")
+            if self._permission_manager is None:
+                raise ValueError("Checkpointed runs require a permission manager.")
+            if tool_whitelist is None:
+                tool_whitelist = ["read_file", "list_dir", "write_file", "bash"]
         if session is not None and store is not None:
             run_path = store.runs_dir(session.id) / run_id
             history = store.read_messages(session.id)
@@ -170,7 +180,7 @@ class AgentRunner:
         for h in self._extra_handlers:
             bus.subscribe(h)
 
-        context = ExecutionContext(
+        context = resume_context or ExecutionContext(
             run_id=run_id,
             goal=goal,
             max_steps=self._config.agent.max_steps,
@@ -181,6 +191,8 @@ class AgentRunner:
             system_prompt_override=system_prompt_override,
         )
         prefill_len = len(history)
+        if checkpoint is not None and resume_context is None:
+            checkpoint.save(context)
 
         async with EventWriter(run_path / "events.jsonl") as writer:
             writer.subscribe(bus)
@@ -226,13 +238,18 @@ class AgentRunner:
                     compactor=compactor,
                     compact_threshold=self._config.compaction.auto_threshold,
                     session_id=session_id_str,
+                    checkpoint=checkpoint,
                 )
                 await loop.run(context)
+                if checkpoint is not None:
+                    checkpoint.save(context)
             except asyncio.CancelledError:
                 cancelled = True
                 if not context.is_done():
                     context.mark_failed("cancelled")
             except Exception:
+                if checkpoint is not None:
+                    raise
                 logging.getLogger(__name__).exception(
                     "agent run failed run_id=%s step=%d", run_id, context.step
                 )

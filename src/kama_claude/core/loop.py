@@ -1,16 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from kama_claude.core.bus.events import StepFinishedEvent, StepStartedEvent
+from kama_claude.core.checkpoint import RunCheckpoint, ToolOutcomeUnknown, ToolStep
 from kama_claude.core.context import ExecutionContext
 from kama_claude.core.events.bus import EventBus
 from kama_claude.core.llm.base import LLMProvider
 from kama_claude.core.tools.invocation import invoke_tool
 from kama_claude.core.tools.registry import ToolRegistry
-import logging
 
 if TYPE_CHECKING:
     from kama_claude.core.compact.compactor import Compactor
@@ -24,7 +25,6 @@ def _now() -> str:
 
 
 class AgentLoop:
-    # 初始化循环所需依赖：LLM provider、工具注册表、事件总线，以及可选的权限管理器、压缩器和 session ID
     def __init__(
         self,
         provider: LLMProvider,
@@ -35,6 +35,7 @@ class AgentLoop:
         compactor: Compactor | None = None,
         compact_threshold: float = 0.80,
         session_id: str = "",
+        checkpoint: RunCheckpoint | None = None,
     ) -> None:
         self._provider = provider
         self._registry = registry
@@ -43,9 +44,63 @@ class AgentLoop:
         self._compactor = compactor
         self._compact_threshold = compact_threshold
         self._session_id = session_id
+        self._checkpoint = checkpoint
+
+    async def _run_saved_tools(self, context: ExecutionContext) -> None:
+        checkpoint = self._checkpoint
+        assert checkpoint is not None and checkpoint.tool_step is not None
+        step = checkpoint.tool_step
+
+        def record_execution() -> None:
+            call = step.remaining[0]
+            tool = self._registry.get(call.name)
+            if tool is not None and not tool.replay_safe:
+                step.executing = True
+                checkpoint.save(context)
+
+        while step.remaining:
+            call = step.remaining[0]
+            if step.executing:
+                raise ToolOutcomeUnknown(call)
+            result = await invoke_tool(
+                self._registry, call, self._bus, context.run_id,
+                permission_manager=self._permission_manager,
+                session_id=self._session_id,
+                before_execute=record_execution,
+            )
+            if step.executing and result.is_error:
+                raise ToolOutcomeUnknown(call)
+            context.add_tool_result(call.id, result.content, is_error=result.is_error)
+            step.remaining.pop(0)
+            step.executing = False
+            checkpoint.save(context)
+
+        await self._finish_step(context, tool_step=True, context_pct=step.context_pct)
+        checkpoint.tool_step = None
+        checkpoint.save(context)
+
+    async def _finish_step(
+        self, context: ExecutionContext, *, tool_step: bool, context_pct: float
+    ) -> None:
+        if not context.is_done() and context.step >= context.max_steps:
+            context.mark_failed("exceeded_max_steps")
+        if (
+            not context.is_done()
+            and tool_step
+            and self._compactor is not None
+            and self._compact_threshold > 0
+            and context_pct >= self._compact_threshold
+        ):
+            await self._compactor.compact(context, self._provider)
+        await self._bus.publish(
+            StepFinishedEvent(run_id=context.run_id, step=context.step, ts=_now())
+        )
 
     # 驱动 plan→act→observe 循环直到上下文终止；CancelledError 向上传播
     async def run(self, context: ExecutionContext) -> None:
+        checkpoint = self._checkpoint
+        if checkpoint is not None and checkpoint.tool_step is not None:
+            await self._run_saved_tools(context)
         while not context.is_done():
             context.step += 1
             await self._bus.publish(
@@ -88,6 +143,13 @@ class AgentLoop:
                 )
             context.add_assistant_message(blocks)
 
+            context_pct = response.usage.context_pct if response.usage is not None else 0.0
+            if checkpoint is not None and response.stop_reason == "tool_use":
+                checkpoint.tool_step = ToolStep(list(response.tool_calls), context_pct)
+                checkpoint.save(context)
+                await self._run_saved_tools(context)
+                continue
+
             # [act] execute each requested tool; errors become tool results so loop continues
             if response.stop_reason == "tool_use":
                 for tc in response.tool_calls:
@@ -103,7 +165,8 @@ class AgentLoop:
                 for tc in response.tool_calls:
                     context.add_tool_result(
                         tc.id,
-                        "Error: output token limit reached before this tool call could be completed. "
+                        "Error: output token limit reached before this tool call "
+                        "could be completed. "
                         "Please break the task into smaller steps and try again.",
                         is_error=True,
                     )
@@ -112,21 +175,10 @@ class AgentLoop:
             if response.stop_reason == "end_turn":
                 context.result = response.text or ""
                 context.mark_success()
-            elif context.step >= context.max_steps:
-                context.mark_failed("exceeded_max_steps")
-
-            # 工具结果追加完毕（messages 末尾为 user）后检查压缩，仅在 run 继续时触发
-            # 此时压缩结果 [user_summary, assistant_ack] 对下一次 LLM 调用是合法输入
-            if (
-                not context.is_done()
-                and response.stop_reason == "tool_use"
-                and self._compactor is not None
-                and self._compact_threshold > 0
-                and response.usage is not None
-                and response.usage.context_pct >= self._compact_threshold
-            ):
-                await self._compactor.compact(context, self._provider)
-
-            await self._bus.publish(
-                StepFinishedEvent(run_id=context.run_id, step=context.step, ts=_now())
+            await self._finish_step(
+                context,
+                tool_step=response.stop_reason == "tool_use",
+                context_pct=context_pct,
             )
+            if checkpoint is not None:
+                checkpoint.save(context)

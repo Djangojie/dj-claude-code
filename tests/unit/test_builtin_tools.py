@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -32,7 +35,9 @@ async def test_bash_nonzero_exit_is_error() -> None:
 # 设计：timeout=1s 搭配 sleep 2 必然超时；验证 error_type 而非 content，避免超时消息格式耦合
 @pytest.mark.asyncio
 async def test_bash_timeout() -> None:
-    result = await BashTool().invoke({"command": "sleep 5", "timeout": 1})
+    args = [sys.executable, "-c", "import time; time.sleep(5)"]
+    command = subprocess.list2cmdline(args) if sys.platform == "win32" else shlex.join(args)
+    result = await BashTool().invoke({"command": command, "timeout": 1})
     assert result.is_error
     assert result.error_type == "timeout"
 

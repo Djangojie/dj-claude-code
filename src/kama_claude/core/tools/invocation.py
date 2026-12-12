@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
@@ -70,6 +71,7 @@ async def invoke_tool(
     *,
     permission_manager: PermissionManager | None = None,
     session_id: str = "",
+    before_execute: Callable[[], None] | None = None,
 ) -> ToolResult:
     t0 = time.monotonic()
 
@@ -141,7 +143,10 @@ async def invoke_tool(
                 elapsed(),
             )
 
-    for attempt in range(1, _MAX_RETRIES + 2):
+    if before_execute is not None:
+        before_execute()
+    max_retries = _MAX_RETRIES if before_execute is None else 0
+    for attempt in range(1, max_retries + 2):
         error_class: str | None = None
         error_message: str | None = None
 
@@ -183,7 +188,7 @@ async def invoke_tool(
         assert error_class is not None and error_message is not None
         ms = elapsed()
 
-        if error_class in _RETRYABLE and attempt <= _MAX_RETRIES:
+        if error_class in _RETRYABLE and attempt <= max_retries:
             await bus.publish(
                 ToolCallFailedEvent(
                     run_id=run_id,
